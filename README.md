@@ -82,8 +82,9 @@ wants it.
 
 ## One base image, many purposes
 
-`docker/Dockerfile` is the **base**: this core, Python and the Marvin CLI. It ships no kinds of job. A purpose image builds `FROM` it,
-adds its tools, and names the modules that define its kinds:
+`docker/Dockerfile` is the **base**: this core and Python, about 120 MB, with no Node and no Marvin CLI (a job talks to Marvin with `marvin_api`).
+It ships no kinds of job. A purpose image builds `FROM` it, adds its tools, and names the modules that define its kinds. `/models` (`HF_HOME`) is
+where a worker keeps what it downloads once (model weights): mount one volume there and every image built on this one shares it:
 
 ```dockerfile
 FROM marvin-worker-base
@@ -113,17 +114,19 @@ nothing is written into a workflow (its `request` step reaches public hosts only
 The short version; [docs/adding-kinds.md](docs/adding-kinds.md) has the full walk-through.
 
 ```python
+from marvin_worker import marvin_api
 from marvin_worker.jobs import job_kind
 
 @job_kind("thumbnails")
 def thumbnails(job, ctx):
-    entries = ctx.marvin("platform", "entries", "list")        # any CLI call, as the pinned token
+    rows = marvin_api.entries(ctx.creds)                        # talk to Marvin with marvin_api, as the pinned token
     ...                                                         # ctx.work is a scratch folder, removed afterwards
     return {"log": "made 12 thumbnails"}                        # fields merged onto the job's record
 ```
 
 `marvin_worker.marvin_api` has the few calls the worker makes itself (read records, download and upload an asset, merge fields into a
-record); anything else goes through the CLI.
+record); anything else is one `marvin_api.request(ctx.creds, path, ...)` to Marvin's HTTP API (it retries a dropped connection safely).
+`ctx.marvin(...)` still runs the Marvin CLI, for an image that adds Node and `@inneropen/marvin-cli` itself; the base image has neither.
 
 ### A worker's files are marked as a worker's
 

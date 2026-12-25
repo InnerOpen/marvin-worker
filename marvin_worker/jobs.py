@@ -6,11 +6,14 @@ The core ships no kinds. An image that builds on it names the modules that defin
 serves any purpose: media rendering, documents, scraping, anything heavy Marvin should hand off."""
 
 import importlib
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
@@ -33,6 +36,32 @@ class JobError(ValueError):
     """A job the worker can't take, or one that can't be done: say what is wrong."""
 
 
+_phase = ""  # what the running job says it is waiting on right now (see `phase`)
+on_phase: Callable[[], None] | None = None  # the runner's: called when a job enters or leaves a phase, so the change is announced at once
+
+
+@contextmanager
+def phase(text: str) -> Iterator[None]:
+    """Say what a long wait inside a job is, so a worker that is quietly downloading a model is not taken for a dead one: while the block
+    runs, the worker's heartbeat says `busy: <text>` (Settings -> Workers shows it) instead of plain `busy`. The first run of a job that
+    needs a model reads several GB over the network in the middle of the job: `with phase("downloading model"): load()`. Nothing here
+    keeps the worker alive (the heartbeat does that, every minute for as long as any job runs); this only says what it is doing."""
+    global _phase
+    before, _phase = _phase, text
+    if on_phase:
+        on_phase()
+    try:
+        yield
+    finally:
+        _phase = before
+        if on_phase:
+            on_phase()
+
+
+def current_phase() -> str:
+    return _phase
+
+
 INPUT_TYPES = ("string", "number", "integer", "boolean", "object", "array", "asset")
 
 
@@ -53,7 +82,7 @@ def job_kind(name: str, *, description: str = "", inputs: dict | None = None, ac
     """Register a kind of job, and declare its contract so Marvin knows what it can be sent:
     `inputs` the arguments it takes (`{"story": "string", "size": "integer?", "source": {"type": "asset", "accepts": ["audio/*"]}}`),
     `accepts` the media types of any file it is handed (for an asset input without its own), `produces` what it gives back,
-    `needs` what the machine must have (`ffmpeg`, `gpu`). The contract is advertised in the worker's heartbeat and checked before a job runs."""
+    `needs` what the machine must have: a program on PATH (`ffmpeg`), a Python module (`python:faster_whisper`, by its import name) or `gpu`. The contract is advertised in the worker's heartbeat and checked before a job runs."""
 
     def register(fn: Callable) -> Callable:
         if (had := HANDLERS.get(name)) is not None and _where(had) != _where(fn):  # the same function again (a module reloaded) is fine
@@ -157,14 +186,26 @@ def load_kinds(modules: str | None = None) -> list[str]:
 
 
 def offered(only: list[str] | None = None) -> list[dict]:
-    """The contracts of the kinds this worker would offer (see `describe_kinds`), each with `missing`: the tools it needs that are not on PATH."""
-    import shutil
-
+    """The contracts of the kinds this worker would offer (see `describe_kinds`), each with `missing`: the needs this machine does not have
+    (a program not on PATH, or a `python:` module that will not import: see `need_met`)."""
     out = []
     for contract in describe_kinds(only):
         needs = [n for n in contract.get("needs") or [] if n != "gpu"]  # a gpu is not a program to look for
-        out.append({**contract, "missing": [n for n in needs if shutil.which(n) is None]})
+        out.append({**contract, "missing": [n for n in needs if not need_met(n)]})
     return out
+
+
+def need_met(need: str) -> bool:
+    """Whether this machine has what a kind says it `needs`. A need is typed by how it is written: a plain name (`ffmpeg`) is a program on
+    PATH, and `python:name` (`python:faster_whisper`) is a Python module this interpreter can import (its import name, not its pip name).
+    On the wire to Marvin a need is the same plain text either way."""
+    kind, _, name = need.partition(":")
+    if kind == "python" and name:
+        try:
+            return importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):  # a dotted name whose parent is missing, or an empty one
+            return False
+    return shutil.which(need) is not None
 
 
 def _inputs_line(contract: dict) -> str:
@@ -197,7 +238,8 @@ def kinds_command() -> int:
         if c.get("produces"):
             print(f"    gives: {', '.join(c['produces'])}")
         for need in c.get("needs") or []:
-            print(f"    needs: {need}" + ("  <- NOT FOUND on this machine's PATH: install it, or jobs of this kind will fail" if need in c["missing"] else ""))
+            where = "this Python can't import it: pip install it into the image" if need.startswith("python:") else "on this machine's PATH: install it"
+            print(f"    needs: {need}" + (f"  <- NOT FOUND, {where}, or jobs of this kind will fail" if need in c["missing"] else ""))
     unfit = sorted({n for c in offer for n in c["missing"]})
     if unfit:
         print(f"\nwarning: not found here: {', '.join(unfit)}")
@@ -220,7 +262,13 @@ class Context:
         log.say(f"{self.name or 'job'}: {text}")
 
     def marvin(self, *args: str) -> object:
-        """Run the Marvin CLI as the worker's pinned token (`ctx.marvin("platform", "entries", "list")`) and return its JSON."""
+        """Run the Marvin CLI as the worker's pinned token (`ctx.marvin("platform", "entries", "list")`) and return its JSON. The base image does
+        not carry the CLI (it needs Node): a job reads and writes Marvin with `marvin_api`, and an image that really wants the CLI adds it."""
+        if shutil.which("marvin") is None:
+            raise JobError(
+                "the Marvin CLI is not in this image (the base image leaves out Node and the CLI): use marvin_api to talk to Marvin, "
+                "or install @inneropen/marvin-cli in your own image"
+            )
         base, token = self.creds
         env = {**os.environ, "MARVIN_API_URL": base, "MARVIN_USER_TOKEN": token}
         done = subprocess.run(["marvin", *args, "--json"], env=env, capture_output=True, text=True, timeout=300)

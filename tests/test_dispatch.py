@@ -552,3 +552,85 @@ def test_a_runner_keeps_saying_busy_while_a_long_job_runs_so_marvin_does_not_sho
     assert len(busy) >= 4, said  # once when it started, then again and again while the job ran
     assert said[-1][0] == "idle"  # and it says idle once, after the job
     assert not [t for t in threading.enumerate() if t.name == "heartbeat"]  # the beat stops with the job
+
+
+def test_a_job_that_says_it_is_downloading_a_model_is_announced_as_such_at_once_and_back_to_busy_after(monkeypatch):
+    """The model's first download happens inside a job, for minutes, on the main thread: the heartbeat thread keeps announcing meanwhile, says
+    what the job is waiting on as soon as it says so (not a minute later), and says plain busy again afterwards."""
+    import threading
+    import time
+
+    said: list[tuple[str, str]] = []
+    waiting, may_go = threading.Event(), threading.Event()
+
+    class Backend:
+        def __init__(self):
+            self.queue = [{"job": "long-1", "kind": "k"}]
+
+        def announce(self, worker):
+            said.append((worker["status"], worker["current_job"]))
+
+        def next_job(self, kinds, name):
+            return self.queue.pop() if self.queue else None
+
+        def report(self, job, changes):
+            pass
+
+    def job(job, creds, report):
+        with jobs.phase("downloading model"):
+            waiting.set()
+            may_go.wait(5)  # the download: the job's own thread is stuck here
+        time.sleep(0.15)  # a beat or two of plain busy after it
+
+    monkeypatch.setattr(jobs, "describe_kinds", lambda only=None: [{"kind": "k", "needs": []}])
+    monkeypatch.setattr(runner, "HEARTBEAT_SECONDS", 0.05)
+    r = runner.Runner(Backend(), None, name="box-1", run=job)
+    stepper = threading.Thread(target=r.step)
+    stepper.start()
+    assert waiting.wait(5)
+    time.sleep(0.3)  # several beats while it "downloads"
+    may_go.set()
+    stepper.join(5)
+
+    assert ("busy: downloading model", "long-1") in said
+    assert said.count(("busy: downloading model", "long-1")) >= 3, said  # the heartbeat kept saying so for as long as it lasted
+    assert said[-1][0] == "idle" and ("busy", "long-1") in said[said.index(("busy: downloading model", "long-1")) :]
+    assert jobs.current_phase() == "" and jobs.on_phase is None  # nothing is left behind
+
+
+def test_the_change_of_phase_is_announced_at_once_not_at_the_next_minute(monkeypatch):
+    import threading
+
+    said: list[str] = []
+
+    class Backend:
+        def __init__(self):
+            self.queue = [{"job": "long-1", "kind": "k"}]
+
+        def announce(self, worker):
+            said.append(worker["status"])
+
+        def next_job(self, kinds, name):
+            return self.queue.pop() if self.queue else None
+
+        def report(self, job, changes):
+            pass
+
+    seen: list[list[str]] = []
+
+    def job(job, creds, report):
+        import time
+
+        time.sleep(0.2)  # the first announce (job started) is long done
+        before = len(said)
+        with jobs.phase("loading model"):
+            time.sleep(0.3)
+            seen.append(said[before:])
+        time.sleep(0.2)  # long enough for leaving the phase to be announced before the job ends
+
+    monkeypatch.setattr(jobs, "describe_kinds", lambda only=None: [{"kind": "k", "needs": []}])
+    assert runner.HEARTBEAT_SECONDS == 60  # the minute: nothing but the phase change can have made the announce below
+    r = runner.Runner(Backend(), None, name="box-1", run=job)
+    assert r.step() is True
+    assert seen == [["busy: loading model"]]
+    assert said[-2:] == ["busy", "idle"]  # leaving the phase is announced at once too, then the job's end
