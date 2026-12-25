@@ -1,4 +1,4 @@
-# A purpose image: the base (the worker core, Python and the Marvin CLI; it ships no kinds) plus your pack and the name of its module.
+# A purpose image: the base (the worker core and Python, nothing else; it ships no kinds) plus your pack and the name of its module.
 #   docker build -f docker/Dockerfile -t marvin-worker-base .                       # once, from the repo root
 #   docker build -f examples/hello/Dockerfile -t hello-worker examples/hello       # this image
 FROM marvin-worker-base

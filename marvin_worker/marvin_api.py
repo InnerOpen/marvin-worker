@@ -1,6 +1,6 @@
 """The few calls the worker makes to Marvin itself: read records, download an asset, upload an asset, merge fields into a record.
 Standard library only. Python's default user agent is refused by Marvin's edge, so every request names this tool. Anything
-beyond these calls a job does with the Marvin CLI (`ctx.marvin(...)`) rather than another client here."""
+beyond these calls a job makes with `request` (one HTTP call to Marvin's API: the retries below come with it)."""
 
 import http.client
 import json

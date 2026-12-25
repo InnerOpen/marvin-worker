@@ -33,7 +33,7 @@ from marvin_worker.jobs import JobError, job_kind
         "shout": {"type": "boolean", "required": False},        # optional: say so, or a job without it is refused
     },
     produces=[],                                                # media types it gives back, e.g. ["audio/mpeg"]
-    needs=[],                                                   # programs the machine must have, e.g. ["ffmpeg"]
+    needs=[],                                                   # what the machine must have: programs, e.g. ["ffmpeg"], or Python modules, e.g. ["python:faster_whisper"]
 )
 def hello(job, ctx):
     name = job["args"]["name"].strip()
@@ -50,7 +50,7 @@ What each part does:
 | `@job_kind("hello", ...)` | registers the function under that name **and declares its contract**. Importing the module is what registers it. |
 | `inputs` | the arguments (`job["args"]`). A type name (`"string"`, or `"string?"` for optional) or `{type, required, description, enum, accepts}`. Types: `string`, `number`, `integer`, `boolean`, `object`, `array`, `asset`. **An input is required unless it says `required: False` (or ends in `?`)**, and its type is checked: a number is not a string. |
 | `produces`, `needs` | what it gives back, and what the machine must have. Both are advertised, and `needs` is checked by the `kinds` command below. |
-| `def hello(job, ctx)` | `job` is `{"job": <record slug>, "args": {...}, ...}`. `ctx.work` is a scratch folder (removed afterwards), `ctx.note(text)` logs a step, `ctx.marvin("platform", "entries", "list")` runs the Marvin CLI as the worker's token and returns its JSON. |
+| `def hello(job, ctx)` | `job` is `{"job": <record slug>, "args": {...}, ...}`. `ctx.work` is a scratch folder (removed afterwards), `ctx.note(text)` logs a step, `marvin_api.entries(ctx.creds)` (and the other calls in `marvin_api`) reads and writes Marvin as the worker's token. |
 | the return value | a dict whose fields are merged onto the job's record (`log`, `result`, or fields of your own type). The worker adds `status`. |
 | `raise JobError(...)` | the plain-words way to fail. Any other exception fails the job too, with its message on the record. |
 
@@ -106,7 +106,9 @@ docker run -d --name hello-runner --restart unless-stopped \
   hello-worker python -m marvin_worker work
 ```
 
-If the image needs programs (ffmpeg, a PDF tool), install them in the same Dockerfile before the `COPY`; list them in the kind's `needs`.
+If the image needs programs (ffmpeg, a PDF tool), install them in the same Dockerfile before the `COPY`; list them in the kind's `needs`. A Python library goes in `needs` as `python:<import name>` (`python:faster_whisper`), so `kinds` looks for it with an import, not on PATH.
+
+A job that waits on something long inside itself, the first download of a model for example, wraps the wait in `with jobs.phase("downloading model"):`. The worker's heartbeat (every minute, for as long as any job runs, from its own thread) then says `busy: downloading model` on Settings -> Workers instead of plain `busy`.
 
 ## 4. Send it a job
 
@@ -142,7 +144,7 @@ If you use a **dispatcher** (a container per job) instead of a runner, each kind
 | It is not on Settings -> Workers at all | The URL or token is wrong; the token is pinned to another workspace; the workspace has no `worker` record type (`marvin platform workers setup`); or the runner is not running (`docker logs`). |
 | A job stays `queued` | No worker offers that kind (the `kind` on the job must be spelt exactly as in `@job_kind`); the runner is busy (it takes one job at a time); or you use a dispatcher and there is no `job-kind` record for it. |
 | A job fails at once with `“x” is needed` or `“x” should be a ...` | The job's `args` do not fit the contract. Optional inputs need `required: False`; numbers are numbers, not text. |
-| A job fails with `marvin ... failed` | A `ctx.marvin(...)` call was refused: the token's role cannot do that in this workspace. |
+| A job fails with `Marvin answered 403` or similar | A `marvin_api` call was refused: the token's role cannot do that in this workspace. (`ctx.marvin(...)` needs the Marvin CLI, which the base image does not carry.) |
 | A job fails and the log is short | Add `ctx.note(...)` lines as the job goes: they are kept on the record even when it fails, so you can see how far it got. |
 
 ## Testing a kind

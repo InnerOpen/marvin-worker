@@ -129,3 +129,29 @@ def test_a_kind_registered_in_code_twice_is_refused_too():
             return {}
 
     assert jobs.HANDLERS["twice"] is first
+
+
+def test_a_python_module_is_a_need_too_and_is_looked_for_by_import_not_on_path(monkeypatch, capsys):
+    """`faster-whisper` is a library, not a program: `kinds` used to say it was not on PATH. `python:name` is imported instead."""
+
+    @jobs.job_kind("hear", needs=["python:json", "python:no_such_module_anywhere", "python:a.b.c", "python:", "gpu"])
+    def hear(job, ctx):
+        return {}
+
+    assert jobs.need_met("python:json") and not jobs.need_met("python:no_such_module_anywhere")
+    assert not jobs.need_met("python:a.b.c") and not jobs.need_met("python:")  # a dotted name with no parent, an empty one: missing, not a crash
+    assert jobs.need_met("sh") and not jobs.need_met("no-such-program-anywhere")
+    (offer,) = jobs.offered()
+    assert offer["missing"] == ["python:no_such_module_anywhere", "python:a.b.c", "python:"]  # a gpu is not looked for
+    assert jobs.kinds_command() == 0
+    out = capsys.readouterr().out
+    assert "needs: python:json\n" in out  # present: no complaint
+    assert "needs: python:no_such_module_anywhere  <- NOT FOUND, this Python can't import it" in out
+    assert "PATH" not in out.split("python:no_such_module_anywhere")[1].splitlines()[0]  # a library is not said to be missing from PATH
+    assert all(isinstance(n, str) for n in offer["needs"])  # to Marvin a need is plain text either way
+
+
+def test_the_marvin_cli_is_not_in_the_base_image_and_a_job_that_asks_for_it_is_told_so(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))  # no `marvin` on it
+    with pytest.raises(jobs.JobError, match="Marvin CLI is not in this image.*marvin_api"):
+        jobs.Context(creds=("https://marvin.example", "t"), work=tmp_path).marvin("platform", "entries", "list")

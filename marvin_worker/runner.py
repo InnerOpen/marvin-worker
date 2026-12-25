@@ -33,8 +33,11 @@ class Runner:
         self.kinds = [c["kind"] for c in self.contracts]
         self.tags = sorted({need for c in self.contracts for need in c["needs"]})
         self.started_at, self.jobs_done, self._beat = now().isoformat(), 0, None
+        self._wake = threading.Event()  # wakes the heartbeat before its minute is up: a job entered or left a `jobs.phase`, or ended
 
     def worker(self, status: str, current: str | None = None) -> dict:
+        if status == "busy" and (doing := jobs.current_phase()):
+            status = f"busy: {doing}"  # "busy: downloading model": Settings -> Workers prints the status as it is
         return {
             "role": "runner", "host": self.name, "status": status, "current_job": current or "", "kinds": self.contracts,
             "tags": ", ".join(self.tags), "last_seen": self.now().isoformat(), "started_at": self.started_at, "jobs_done": self.jobs_done,
@@ -53,8 +56,14 @@ class Runner:
             traceback.print_exc()
 
     def _beat_while_busy(self, job: str, done: threading.Event) -> None:
-        """Say "busy" every HEARTBEAT_SECONDS until the job is over (never fatal: `announce` swallows a Marvin that is unreachable for a moment)."""
-        while not done.wait(HEARTBEAT_SECONDS):
+        """Say "busy" every HEARTBEAT_SECONDS until the job is over (never fatal: `announce` swallows a Marvin that is unreachable for a moment),
+        and at once when the job says it is in a new `jobs.phase` ("downloading model"). This runs in its own thread, so a job stuck in a
+        long download on the main thread does not stop it."""
+        while True:
+            self._wake.wait(HEARTBEAT_SECONDS)
+            if done.is_set():
+                return
+            self._wake.clear()
             self.announce("busy", job, force=True)
 
     def step(self) -> bool:
@@ -70,12 +79,16 @@ class Runner:
         log.say(f"{job['job']}: claimed ({job['kind']}) by {self.name}")
         self.announce("busy", job["job"], force=True)
         done = threading.Event()
+        self._wake.clear()
+        jobs.on_phase = self._wake.set
         beat = threading.Thread(target=self._beat_while_busy, args=(job["job"], done), name="heartbeat", daemon=True)
         beat.start()  # a job can run for many minutes: Marvin shows a worker that is silent for three minutes as offline, so it keeps saying "busy"
         try:
             self.run(job, self.creds, report=lambda changes: self.backend.report(job, changes))
         finally:
+            jobs.on_phase = None
             done.set()
+            self._wake.set()
             beat.join(timeout=5)
         self.jobs_done += 1
         self.announce("idle", force=True)
