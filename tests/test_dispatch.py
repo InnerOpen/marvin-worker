@@ -521,3 +521,34 @@ def test_the_dispatcher_names_its_image_too(monkeypatch, marvin):
     dispatch.Dispatcher(marvin, launchers={"local": lambda *a: None}, reapers={}, now=lambda: NOW, claim_settle=0).tick()
     beat = next(r for r in FakeMarvin.rows if r["slug"].startswith("worker-dispatcher-"))["dataJson"]
     assert beat["image"] == "studio-worker" and beat["version"] == "v35"
+
+
+def test_a_runner_keeps_saying_busy_while_a_long_job_runs_so_marvin_does_not_show_it_offline(monkeypatch):
+    import threading
+    import time
+
+    said: list[tuple[str, str]] = []
+
+    class Backend:
+        def __init__(self):
+            self.queue = [{"job": "long-1", "kind": "k"}]
+
+        def announce(self, worker):
+            said.append((worker["status"], worker["current_job"]))
+
+        def next_job(self, kinds, name):
+            return self.queue.pop() if self.queue else None
+
+        def report(self, job, changes):
+            pass
+
+    monkeypatch.setattr(jobs, "describe_kinds", lambda only=None: [{"kind": "k", "needs": []}])
+    monkeypatch.setattr(runner, "HEARTBEAT_SECONDS", 0.05)
+    r = runner.Runner(Backend(), None, name="box-1", run=lambda job, creds, report: time.sleep(0.4))
+
+    assert r.step() is True
+
+    busy = [s for s in said if s == ("busy", "long-1")]
+    assert len(busy) >= 4, said  # once when it started, then again and again while the job ran
+    assert said[-1][0] == "idle"  # and it says idle once, after the job
+    assert not [t for t in threading.enumerate() if t.name == "heartbeat"]  # the beat stops with the job
