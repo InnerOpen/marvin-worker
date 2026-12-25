@@ -225,6 +225,10 @@ def update_entry(creds: Creds, slug: str, changes: dict) -> dict:
     row = next(iter(query(creds, {"entries": slug}, limit=1)), None)  # Marvin looks the one record up; no listing the whole workspace
     if row is None:
         raise MarvinError(f"no record “{slug}” to write to")
+    return _patch(creds, row, changes)
+
+
+def _patch(creds: Creds, row: dict, changes: dict) -> dict:
     data = {**(row.get("dataJson") or row.get("data") or {}), **changes}
     return json.loads(request(creds, f"/api/platform/entries/{row['id']}", method="PATCH", data=json.dumps({"dataJson": data}).encode(), content_type="application/json"))
 
@@ -263,15 +267,40 @@ def create_entry(creds: Creds, entry_type_id: str, slug: str, title: str, data: 
 def claim(creds: Creds, slug: str, who: str, at: str, *, settle: float = 0.4) -> bool:
     """Take a queued job for `who`: write it as claimed, wait a moment for any rival's write to land, then read it back and keep it only
     if it is still ours. Two workers reaching for the same job end with exactly one winner, except in a narrow window at heavy load; a
-    broker would remove even that (see BACKLOG.md). False if it is not queued any more or another worker won."""
+    broker would remove even that (see BACKLOG.md). False if it is not queued any more or another worker won.
+
+    Nothing looks after a job that stays `claimed` (the queue only reads `queued` ones), so if anything fails once the claim is written
+    (the read-back, a line that drops, an answer that makes no sense) the claim is undone first (`release`) and the failure is raised as it
+    was: the caller logs it and tries again after its poll, and the job is waiting in the queue for whoever comes next."""
     import time
 
     row = next(iter(query(creds, {"entries": slug}, limit=1)), None)
     data = (row or {}).get("dataJson") or {}
     if row is None or data.get("status") != "queued":
         return False
-    update_entry(creds, slug, {"status": "claimed", "claimed_by": who, "claimed_at": at, "attempts": int(data.get("attempts") or 0) + 1, "log": ""})
-    if settle:
-        time.sleep(settle)
-    again = next(iter(query(creds, {"entries": slug}, limit=1)), None)
+    try:
+        update_entry(creds, slug, {"status": "claimed", "claimed_by": who, "claimed_at": at, "attempts": int(data.get("attempts") or 0) + 1, "log": ""})
+        if settle:
+            time.sleep(settle)
+        again = next(iter(query(creds, {"entries": slug}, limit=1)), None)
+    except Exception as e:  # noqa: BLE001 — whatever it was, a job this worker will not run must not stay claimed by it
+        release(creds, slug, who, f"the claim could not be confirmed ({type(e).__name__}: {e})")
+        raise
     return ((again or {}).get("dataJson") or {}).get("claimed_by") == who
+
+
+def release(creds: Creds, slug: str, who: str, why: str) -> bool:
+    """Put a job `who` claimed and never ran back in the queue, and say why on its log. It acts only if the record is still `claimed` by
+    `who`: one that has moved on (running, done, failed), been queued again, or been taken by another worker is left exactly as it is.
+    Best effort and never raises: if Marvin cannot be reached, or refuses, the job stays as it was and one plain line on the worker's own log
+    says so. True if the job was put back. The claim counted a try; a job that never ran is not one, so that is taken back too."""
+    try:
+        row = next(iter(query(creds, {"entries": slug}, limit=1)), None)
+        data = (row or {}).get("dataJson") or {}
+        if row is None or data.get("status") != "claimed" or data.get("claimed_by") != who:
+            return False
+        _patch(creds, row, {"status": "queued", "attempts": max(0, int(data.get("attempts") or 0) - 1), "log": f"Put back in the queue: {why[:300]}"})
+        return True
+    except Exception as e:  # noqa: BLE001 — a release that cannot be done is said, never raised: it runs on the way out of another failure
+        log.say(f"{slug}: could not put it back in the queue ({type(e).__name__}: {e}); it may still be claimed by {who}: queue it again by hand")
+        return False

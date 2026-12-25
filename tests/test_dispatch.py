@@ -18,6 +18,7 @@ class FakeMarvin(BaseHTTPRequestHandler):
     """Records in memory; /entries/query filters on entry_type and data like Marvin's; PATCH merges."""
 
     rows: list = []
+    refuse = None  # a test's own rule: (method, path, payload) -> an HTTP status to answer with instead, or None to answer as usual
 
     def _json(self, status, body):
         self.send_response(status)
@@ -31,6 +32,8 @@ class FakeMarvin(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if FakeMarvin.refuse and (status := FakeMarvin.refuse("POST", self.path, payload)):
+            return self._json(status, {"error": "refused"})
         if self.path == "/api/platform/entries":  # create
             row = {"id": f"id-{payload['slug']}", "slug": payload["slug"], "entryType": "worker", "dataJson": payload["dataJson"]}
             FakeMarvin.rows.append(row)
@@ -47,6 +50,8 @@ class FakeMarvin(BaseHTTPRequestHandler):
 
     def do_PATCH(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if FakeMarvin.refuse and (status := FakeMarvin.refuse("PATCH", self.path, body)):
+            return self._json(status, {"error": "refused"})
         row = next(r for r in FakeMarvin.rows if f"/{r['id']}" in self.path)
         row["dataJson"] = body["dataJson"]
         self._json(200, row)
@@ -65,7 +70,7 @@ def _kind(kind="audio-cut", **data):
 
 @pytest.fixture
 def marvin():
-    FakeMarvin.rows = []
+    FakeMarvin.rows, FakeMarvin.refuse = [], None
     server = HTTPServer(("127.0.0.1", 0), FakeMarvin)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield (f"http://127.0.0.1:{server.server_port}", "pinned-token")
@@ -634,3 +639,220 @@ def test_the_change_of_phase_is_announced_at_once_not_at_the_next_minute(monkeyp
     assert r.step() is True
     assert seen == [["busy: loading model"]]
     assert said[-2:] == ["busy", "idle"]  # leaving the phase is announced at once too, then the job's end
+
+
+# ── a claim that goes wrong must not strand the job ───────────────────────────
+
+
+def _refuse_reads_after_claim(slug, times, status=401, then=None):
+    """Marvin's pool is saturated: once the claim has landed, the next `times` reads of that record are turned away (the token is fine).
+    Triggered by what the record says, not by counting calls. `then` runs when a read is turned away (a rival's write landing, say)."""
+    left = [times]
+
+    def refuse(method, path, payload):
+        if method == "POST" and path.endswith("/entries/query") and payload["spec"].get("entries") == slug and _data(slug).get("status") == "claimed" and left[0]:
+            left[0] -= 1
+            if then:
+                then()
+            return status
+
+    FakeMarvin.refuse = refuse
+
+
+def _also_refuse(method, status, when):
+    """Add a rule to the one in force: answer `status` to this method's writes when `when(dataJson)` holds."""
+    before = FakeMarvin.refuse
+    FakeMarvin.refuse = lambda m, p, body: (before and before(m, p, body)) or (status if m == method and when(body["dataJson"]) else None)
+
+
+def _runner(creds, name="box-1", **kw):
+    return runner.Runner(backends.MarvinBackend(creds, settle=0), creds, name=name, only=["audio-cut-t"], now=lambda: NOW, **kw)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_a_claim_whose_reread_fails_puts_the_job_back_in_the_queue_and_says_why(marvin, status):
+    FakeMarvin.rows = [_job("job-1", kind="k")]
+    _refuse_reads_after_claim("job-1", 1, status)
+
+    with pytest.raises(marvin_api.MarvinError, match=str(status)):  # the failure is still raised: the caller waits a poll before trying again
+        marvin_api.claim(marvin, "job-1", "box-1", NOW.isoformat(), settle=0)
+
+    assert _data("job-1")["status"] == "queued" and _data("job-1")["attempts"] == 0  # not claimed, and the claim that never ran is not counted
+    assert "could not be confirmed" in _data("job-1")["log"] and str(status) in _data("job-1")["log"]  # the record says why it is back
+    assert marvin_api.claim(marvin, "job-1", "box-2", NOW.isoformat(), settle=0) is True  # so anyone can take it
+
+
+def test_a_claim_whose_reread_always_fails_leaves_it_claimed_and_says_so_plainly(marvin, capsys):
+    FakeMarvin.rows = [_job("job-1", kind="k")]
+    _refuse_reads_after_claim("job-1", 99)  # the release cannot read the record either
+
+    with pytest.raises(marvin_api.MarvinError, match="401"):  # the claim's own failure, not the release's
+        marvin_api.claim(marvin, "job-1", "box-1", NOW.isoformat(), settle=0)
+
+    said = capsys.readouterr().out
+    assert _data("job-1")["status"] == "claimed"
+    assert "job-1: could not put it back in the queue" in said and "may still be claimed by box-1" in said and "401" in said
+
+
+def test_a_release_whose_write_is_refused_says_so_plainly_too(marvin, capsys):
+    FakeMarvin.rows = [_job("job-1", kind="k")]
+    _refuse_reads_after_claim("job-1", 1)
+    _also_refuse("PATCH", 500, lambda data: data["status"] == "queued")
+
+    with pytest.raises(marvin_api.MarvinError, match="401"):
+        marvin_api.claim(marvin, "job-1", "box-1", NOW.isoformat(), settle=0)
+
+    assert _data("job-1")["status"] == "claimed" and "job-1: could not put it back in the queue" in capsys.readouterr().out
+
+
+def test_a_release_leaves_alone_a_job_another_worker_has_taken(marvin):
+    FakeMarvin.rows = [_job("job-1", kind="k")]
+    _refuse_reads_after_claim("job-1", 1, then=lambda: _data("job-1").update(claimed_by="box-2"))  # a rival's write lands as ours is read back
+
+    with pytest.raises(marvin_api.MarvinError):
+        marvin_api.claim(marvin, "job-1", "box-1", NOW.isoformat(), settle=0)
+
+    assert _data("job-1")["status"] == "claimed" and _data("job-1")["claimed_by"] == "box-2" and _data("job-1")["attempts"] == 1
+
+
+def test_a_release_never_touches_a_job_that_moved_on(marvin):
+    FakeMarvin.rows = [_job("a", status="running", claimed_by="box-1"), _job("b", status="queued"), _job("c", status="done", claimed_by="box-1")]
+
+    assert [marvin_api.release(marvin, s, "box-1", "x") for s in "abc"] == [False, False, False]
+    assert [_data(s)["status"] for s in "abc"] == ["running", "queued", "done"]
+
+
+def test_a_runner_whose_claim_cannot_be_confirmed_carries_on_and_takes_the_job_next_pass(audio_cut, marvin):
+    FakeMarvin.rows = [_job("job-1", kind="audio-cut-t")]
+    _refuse_reads_after_claim("job-1", 1)
+    r = _runner(marvin)
+
+    assert r.step() is False  # no crash: the pass is lost, and nothing is left claimed
+    assert _data("job-1")["status"] == "queued"
+    assert r.step() is True and _data("job-1")["status"] == "done" and _data("job-1")["attempts"] == 1
+
+
+def test_a_runner_that_cannot_reach_marvin_at_all_after_claiming_does_not_crash(audio_cut, marvin, capsys):
+    FakeMarvin.rows = [_job("job-1", kind="audio-cut-t")]
+    _refuse_reads_after_claim("job-1", 99)
+
+    assert _runner(marvin).step() is False
+
+    assert _data("job-1")["status"] == "claimed" and "could not put it back in the queue" in capsys.readouterr().out  # the restart below is what recovers it
+
+
+def test_a_job_that_could_not_be_started_is_put_back_and_the_runner_carries_on(audio_cut, marvin):
+    FakeMarvin.rows = [_job("job-1", kind="audio-cut-t")]
+    refused = []
+
+    def refuse(method, path, body):  # the first write of `running` only
+        if method == "PATCH" and body["dataJson"]["status"] == "running" and not refused:
+            refused.append(1)
+            return 401
+
+    FakeMarvin.refuse = refuse
+    r = _runner(marvin)
+
+    assert r.step() is False and _data("job-1")["status"] == "queued"  # run_job never got to start it
+    assert r.step() is True and _data("job-1")["status"] == "done"
+
+
+def test_a_run_that_raises_after_the_job_started_is_not_put_back(audio_cut, marvin):
+    FakeMarvin.rows = [_job("job-1", kind="audio-cut-t")]
+
+    def run(job, creds, report):
+        report({"status": "running", "log": ""})
+        raise RuntimeError("Marvin went away while the outcome was written")
+
+    with pytest.raises(RuntimeError):  # as before: not hidden
+        _runner(marvin, run=run).step()
+
+    assert _data("job-1")["status"] == "running"  # it did start: not a job to run again unasked
+
+
+def test_a_dispatcher_whose_claim_cannot_be_confirmed_puts_the_job_back_and_starts_it_next_tick(marvin):
+    FakeMarvin.rows = [_kind(), _job("job-1")]
+    _refuse_reads_after_claim("job-1", 1)
+    started = []
+    dispatcher = _dispatcher(marvin, started)
+
+    with pytest.raises(marvin_api.MarvinError):  # main() prints it and waits a poll
+        dispatcher.tick()
+
+    assert started == [] and _data("job-1")["status"] == "queued"
+    assert dispatcher.tick() == 1 and len(started) == 1 and _data("job-1")["status"] == "claimed"
+
+
+def test_a_restarted_runner_puts_back_the_jobs_it_left_claimed_and_only_those(audio_cut, marvin, capsys):
+    FakeMarvin.rows = [
+        _job("ours-1", kind="audio-cut-t", status="claimed", claimed_by="box-1", attempts=1),
+        _job("theirs", kind="audio-cut-t", status="claimed", claimed_by="box-2", attempts=1),
+        _job("ours-2", kind="audio-cut-t", status="claimed", claimed_by="box-1", attempts=3),
+        _job("ours-running", kind="audio-cut-t", status="running", claimed_by="box-1"),
+        _job("waiting", kind="audio-cut-t"),
+    ]
+    r = _runner(marvin)
+
+    assert r.requeue_own() is True
+
+    said = capsys.readouterr().out
+    assert [_data(s)["status"] for s in ("ours-1", "ours-2", "ours-running", "waiting", "theirs")] == ["queued", "queued", "running", "queued", "claimed"]
+    assert _data("theirs")["claimed_by"] == "box-2"  # another worker's name: left alone
+    assert _data("ours-1")["attempts"] == 0 and _data("ours-2")["attempts"] == 2  # a claim that never ran is not a try
+    assert "ours-1: " in said and "ours-2: " in said and "ours-running" not in said and "theirs" not in said  # each put-back is a line of the log
+    assert r.step() is True and _data("ours-1")["status"] == "done"  # and it is the first thing the runner takes
+
+
+def test_a_restart_that_cannot_put_one_job_back_still_does_the_others_and_says_which(audio_cut, marvin, capsys):
+    FakeMarvin.rows = [_job(s, kind="audio-cut-t", status="claimed", claimed_by="box-1") for s in ("ours-1", "ours-2")]
+    FakeMarvin.refuse = lambda m, p, body: 500 if m == "PATCH" and p.endswith("/id-ours-1") else None
+
+    assert _runner(marvin).requeue_own() is True
+
+    said = capsys.readouterr().out
+    assert _data("ours-1")["status"] == "claimed" and _data("ours-2")["status"] == "queued"
+    assert "ours-1: could not put it back in the queue" in said
+
+
+def test_a_restart_while_marvin_is_out_of_reach_does_not_stop_the_runner_and_looks_again_later(audio_cut, marvin, capsys):
+    FakeMarvin.rows = [_job("ours-1", kind="audio-cut-t", status="claimed", claimed_by="box-1")]
+    FakeMarvin.refuse = lambda m, p, body: 401
+    r = _runner(marvin)
+
+    assert r.requeue_own() is False and _data("ours-1")["status"] == "claimed"
+    assert "box-1" in capsys.readouterr().out  # said, in plain words
+
+    FakeMarvin.refuse = None
+    assert r.requeue_own() is True and _data("ours-1")["status"] == "queued"
+
+
+def test_a_backend_that_only_has_the_three_calls_has_nothing_to_put_back_and_a_fanout_asks_its_primary(marvin):
+    class Plain(backends.Backend):
+        pass
+
+    assert Plain().release({"job": "j", "kind": "k"}, "box-1", "why") is False and Plain().release_all("box-1") == []
+
+    FakeMarvin.rows = [_job("ours-1", status="claimed", claimed_by="box-1")]
+    assert backends.Fanout(backends.MarvinBackend(marvin), []).release_all("box-1") == ["ours-1"] and _data("ours-1")["status"] == "queued"
+
+
+def test_runner_main_puts_back_its_own_claimed_jobs_before_it_polls_and_then_takes_them(audio_cut, marvin, monkeypatch, capsys):
+    class Stop(Exception):
+        pass
+
+    def idle(seconds):  # the poll pause is the only sleep of this length: the pass found nothing, so the test is over
+        if seconds == 123:
+            raise Stop
+
+    FakeMarvin.rows = [_job("ours-1", kind="audio-cut-t", status="claimed", claimed_by="box-1"), _job("theirs", kind="audio-cut-t", status="claimed", claimed_by="box-2")]
+    for key, value in {"MARVIN_API_URL": marvin[0], "MARVIN_USER_TOKEN": marvin[1], "WORKER_NAME": "box-1", "WORKER_KINDS": "audio-cut-t", "WORKER_POLL_SECONDS": "123"}.items():
+        monkeypatch.setenv(key, value)
+    for key in ("WORKER_BACKEND", "WORKER_SINKS", "WORKER_JOB_MODULES"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(runner.time, "sleep", idle)
+
+    with pytest.raises(Stop):
+        runner.main()
+
+    assert _data("ours-1")["status"] == "done" and _data("ours-1")["attempts"] == 1 and _data("theirs")["status"] == "claimed"
+    assert "ours-1: was still claimed by box-1" in capsys.readouterr().out

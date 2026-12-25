@@ -4,6 +4,11 @@
     next_job(kinds, who)     claim the next queued job of a kind this worker has, or None
     report(job, changes)     the job's status, log and results
 
+and two that undo a claim (a backend that does not define them has nothing to undo, and the worker works as before):
+
+    release(job, who, why)   put back a job `who` claimed and never started; True if it was
+    release_all(who)         at start-up: put back every job `who` still holds as claimed; the ids put back
+
 `MarvinBackend` (the default) keeps all three in Marvin's records: Marvin is the source of truth and its Workers page reads them.
 `HttpSink` is an EXTRA destination for announce and report (any URL that takes JSON). `Fanout` sends to the primary and every sink, so a
 heartbeat can also reach another system. A queue (RabbitMQ, Redis) is another implementation of the same three calls: put it in a
@@ -32,6 +37,12 @@ class Backend:
     def report(self, job: Job, changes: dict) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
+    def release(self, job: Job, who: str, why: str) -> bool:
+        return False
+
+    def release_all(self, who: str) -> list[str]:
+        return []
+
 
 def worker_slug(worker: dict) -> str:
     host = "".join(c if c.isalnum() else "-" for c in str(worker.get("host", "")).lower()).strip("-")
@@ -55,6 +66,16 @@ class MarvinBackend(Backend):
 
     def report(self, job: Job, changes: dict) -> None:
         marvin_api.update_entry(self.creds, job["job"], changes)
+
+    def release(self, job: Job, who: str, why: str) -> bool:
+        return marvin_api.release(self.creds, job["job"], who, why)
+
+    def release_all(self, who: str) -> list[str]:
+        """The jobs still `claimed` by `who`, put back in the queue. Marvin is asked for the claimed ones and the name is matched here: a
+        job is only ever put back if its record says this name took it (and `release` checks that again, on the record as it is then)."""
+        held = marvin_api.query(self.creds, {"entry_type": "job", "data": {"status": "claimed"}, "sort": {"by": "created_at", "direction": "asc"}})
+        mine = [row["slug"] for row in held if (row.get("dataJson") or {}).get("claimed_by") == who]
+        return [slug for slug in mine if marvin_api.release(self.creds, slug, who, f"{who} was restarted while it held this job")]
 
 
 class HttpSink(Backend):
@@ -99,6 +120,12 @@ class Fanout(Backend):
     def report(self, job: Job, changes: dict) -> None:
         for backend in (self.primary, *self.sinks):
             backend.report(job, changes)
+
+    def release(self, job: Job, who: str, why: str) -> bool:
+        return self.primary.release(job, who, why)
+
+    def release_all(self, who: str) -> list[str]:
+        return self.primary.release_all(who)
 
 
 def load_backend(creds: marvin_api.Creds) -> Backend:
