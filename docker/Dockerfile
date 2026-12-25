@@ -1,4 +1,4 @@
-# The base image: a generic job worker for Marvin, as small as it can be (Python and the worker core, about 130 MB). It holds no tools of
+# The base image: a generic job worker for Marvin, as small as it can be (Python and the worker core, about 120 MB). It holds no tools of
 # its own and no Node: the worker talks to Marvin over HTTP with `marvin_api` (standard library only). A purpose image builds FROM this
 # one, adds what its jobs need (ffmpeg, a PDF toolkit, a browser...) and names the modules that define its kinds of job in
 # WORKER_JOB_MODULES. It keeps nothing of its own (Marvin's records are the state), so it can be restarted or replaced at any time.

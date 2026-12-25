@@ -82,7 +82,7 @@ wants it.
 
 ## One base image, many purposes
 
-`docker/Dockerfile` is the **base**: this core and Python, about 130 MB, with no Node and no Marvin CLI (a job talks to Marvin with `marvin_api`).
+`docker/Dockerfile` is the **base**: this core and Python, about 120 MB, with no Node and no Marvin CLI (a job talks to Marvin with `marvin_api`).
 It ships no kinds of job. A purpose image builds `FROM` it, adds its tools, and names the modules that define its kinds. `/models` (`HF_HOME`) is
 where a worker keeps what it downloads once (model weights): mount one volume there and every image built on this one shares it:
 
