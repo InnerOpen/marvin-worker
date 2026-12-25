@@ -11,6 +11,7 @@ Environment: MARVIN_API_URL, MARVIN_USER_TOKEN, WORKER_JOB_MODULES, WORKER_NAME 
 
 import os
 import socket
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -51,6 +52,11 @@ class Runner:
         except Exception:  # noqa: BLE001 — Marvin unreachable for a moment must not stop the worker
             traceback.print_exc()
 
+    def _beat_while_busy(self, job: str, done: threading.Event) -> None:
+        """Say "busy" every HEARTBEAT_SECONDS until the job is over (never fatal: `announce` swallows a Marvin that is unreachable for a moment)."""
+        while not done.wait(HEARTBEAT_SECONDS):
+            self.announce("busy", job, force=True)
+
     def step(self) -> bool:
         """One pass: announce if due, take a job if there is one and run it. True if a job ran."""
         self.announce()
@@ -63,7 +69,14 @@ class Runner:
             return False
         log.say(f"{job['job']}: claimed ({job['kind']}) by {self.name}")
         self.announce("busy", job["job"], force=True)
-        self.run(job, self.creds, report=lambda changes: self.backend.report(job, changes))
+        done = threading.Event()
+        beat = threading.Thread(target=self._beat_while_busy, args=(job["job"], done), name="heartbeat", daemon=True)
+        beat.start()  # a job can run for many minutes: Marvin shows a worker that is silent for three minutes as offline, so it keeps saying "busy"
+        try:
+            self.run(job, self.creds, report=lambda changes: self.backend.report(job, changes))
+        finally:
+            done.set()
+            beat.join(timeout=5)
         self.jobs_done += 1
         self.announce("idle", force=True)
         return True
