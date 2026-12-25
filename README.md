@@ -71,6 +71,12 @@ have. **A job is checked against its kind's contract before anything runs**: mis
 type (a PDF sent to an audio cutter), fail the job at once with a plain message on its record.
 
 Two workers reaching for one job: the claim writes `claimed_by`, waits a moment, reads it back and keeps it only if it is still theirs.
+If anything fails after a claim is written and before the job starts (the read-back, a dropped connection), the worker puts the job back to `queued`
+and carries on; it acts only if the record is still `claimed` by that worker. And when a runner starts, it first puts back every job still `claimed`
+under its own name (a crash or a restart between the claim and the start leaves one), and logs each id. A job that had already started (`running`) is
+left alone, since running it again may not be safe. **Worker names must be unique**: this rests on `WORKER_NAME`, so two runners that share one would
+put back each other's fresh claims. Keep a runner's name the same across restarts too (the default is the machine's name, which a recreated container
+does not keep).
 
 ### Where it announces and finds jobs: a backend
 

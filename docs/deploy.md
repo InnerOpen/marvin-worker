@@ -53,6 +53,11 @@ python -m marvin_worker work          # a runner;  `dispatch` for a dispatcher
 Keep it running with systemd (a user unit with `Restart=always` and an `EnvironmentFile=` holding the variables, mode 600) or tmux. It shows up on
 Settings -> Workers within a minute. Set `WORKER_POLL_SECONDS=3` to look for jobs more often.
 
+**Worker names must be unique.** A runner claims jobs under its `WORKER_NAME` (default: the machine's name), and on start-up puts back in the queue every job still
+`claimed` under that name, which is how a restart recovers a job it had claimed but not yet begun (each is logged by id). Two runners with the same name would put back
+each other's fresh claims, so give every runner its own, and keep it the same across restarts: a container recreated without `WORKER_NAME` gets a new machine name and
+recovers nothing. A job that was already `running` when the runner stopped is not touched.
+
 ## Docker
 
 **A runner**, always on:
