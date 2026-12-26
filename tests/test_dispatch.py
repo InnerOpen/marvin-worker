@@ -509,6 +509,42 @@ def test_a_worker_names_the_image_it_runs_in_its_heartbeat(monkeypatch, audio_cu
     assert (beat["image"], beat["version"], beat["revision"]) == ("studio-worker", "v35", "abc1234")
 
 
+def test_a_runner_and_a_dispatcher_each_say_what_machine_they_run_on(monkeypatch, audio_cut, marvin):
+    monkeypatch.setenv("WORKER_MACHINE", "gpu-box")
+    FakeMarvin.rows = []
+    r = runner.Runner(backends.MarvinBackend(marvin, settle=0), marvin, name="box-3", only=["audio-cut-t"], now=lambda: NOW)
+    r.announce(force=True)
+    _dispatcher(marvin, []).heartbeat({})
+    for slug in ("worker-runner-box-3", next(x["slug"] for x in FakeMarvin.rows if x["slug"].startswith("worker-dispatcher-"))):
+        beat = _data(slug)
+        assert beat["machine"]["hostname"] == "gpu-box" and beat["machine"]["python"] and "cpus" in beat["machine"], slug
+
+
+def test_a_runner_whose_record_is_moved_to_the_trash_gets_it_back_on_its_next_beat(audio_cut, trash_marvin):
+    creds = ("https://marvin.example", "tok")
+    clock = [NOW]
+    r = runner.Runner(backends.MarvinBackend(creds, settle=0), creds, name="box-4", only=["audio-cut-t"], now=lambda: clock[0])
+    r.announce()
+    trash_marvin.trash()  # Remove, on Settings -> Workers
+    for minute in (1, 2, 3):
+        clock[0] = NOW + timedelta(minutes=minute)
+        r.announce()
+    assert trash_marvin.slugs() == ["worker-runner-box-4"] and trash_marvin.live()[0]["dataJson"]["last_seen"] == clock[0].isoformat()
+
+
+def test_a_dispatcher_whose_record_is_moved_to_the_trash_makes_at_most_one_more_whatever_happens(trash_marvin):
+    creds = ("https://marvin.example", "tok")
+    trash_marvin.refuse = lambda method, path, body: 500 if path.endswith("/restore") else None  # the worst case: it cannot be restored
+    clock = [NOW]
+    d = dispatch.Dispatcher(creds, launchers={}, reapers={}, now=lambda: clock[0], claim_settle=0, modes=set())
+    d.heartbeat({})
+    trash_marvin.trash()
+    for minute in (1, 2, 3, 4):
+        clock[0] = NOW + timedelta(minutes=minute)
+        d.heartbeat({})
+    assert len(trash_marvin.rows) == 2 and trash_marvin.live()[0]["dataJson"]["last_seen"] == clock[0].isoformat()  # never one for every beat
+
+
 def test_a_worker_that_was_told_nothing_says_nothing_about_its_image(monkeypatch):
     from marvin_worker import jobs as jobs_module
 

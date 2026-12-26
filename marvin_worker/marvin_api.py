@@ -233,14 +233,42 @@ def _patch(creds: Creds, row: dict, changes: dict) -> dict:
     return json.loads(request(creds, f"/api/platform/entries/{row['id']}", method="PATCH", data=json.dumps({"dataJson": data}).encode(), content_type="application/json"))
 
 
+_adopted: dict[tuple[str, str], str] = {}  # (Marvin's address, the slug asked for) -> the slug Marvin gave the record made for it
+
+
 def upsert_entry(creds: Creds, entry_type: str, slug: str, title: str, data: dict) -> dict:
-    """Create the record if it is not there, else merge `data` into it: for a record the worker itself keeps (its heartbeat)."""
+    """Create the record if it is not there, else merge `data` into it: for a record the worker itself keeps (its heartbeat).
+
+    A record a person moved to the Trash is not found by its slug, and Marvin gives a new one made under that slug the next free one
+    (`slug-2`), so each beat would make another. Two guards: a trashed record with exactly this slug is restored rather than made again
+    (`restore_trashed`), and when a create is given another slug than the one asked for, that slug is the record's for the rest of this
+    process (`_adopted`), so at most one extra record is ever made."""
+    asked, slug = slug, _adopted.get((creds[0], slug), slug)
     if query(creds, {"entries": slug}, limit=1):
         return update_entry(creds, slug, data)
+    if (back := restore_trashed(creds, entry_type, slug)) is not None:
+        return _patch(creds, back, data)
     types = {t["slug"]: t["id"] for t in json.loads(request(creds, "/api/platform/entry-types"))}
     if entry_type not in types:
         raise MarvinError(f"this workspace has no “{entry_type}” entry type")
-    return create_entry(creds, types[entry_type], slug, title, data)
+    made = create_entry(creds, types[entry_type], slug, title, data)
+    if made.get("slug") and made["slug"] != slug:
+        _adopted[(creds[0], asked)] = made["slug"]
+    return made
+
+
+def restore_trashed(creds: Creds, entry_type: str, slug: str) -> dict | None:
+    """Take the record `slug` out of the Trash, if it is there: the row as the Trash had it, or None when it is not in the Trash or the
+    Trash could not be read or the restore failed (the caller then makes a new record). Marvin's own `slug` filter is not trusted here:
+    the trashed records of the type are read and the exact slug is matched on this side."""
+    try:
+        row = next((r for r in query(creds, {"entry_type": entry_type, "statuses": ["trashed"]}, limit=PAGE) if r.get("slug") == slug), None)
+        if row is not None:
+            request(creds, f"/api/platform/entries/{row['id']}/restore", method="POST", data=b"{}", content_type="application/json")
+        return row
+    except Exception as e:  # noqa: BLE001 — a heartbeat falls back to making a record; it never fails over the Trash
+        log.say(f"{slug}: could not take it out of the Trash ({type(e).__name__}: {e}); making a new record instead")
+        return None
 
 
 def create_entry(creds: Creds, entry_type_id: str, slug: str, title: str, data: dict, *, status: str = "draft") -> dict:
