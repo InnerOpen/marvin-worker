@@ -249,3 +249,87 @@ def test_entries_keeps_every_row_that_has_no_id(monkeypatch):
     """Two rows without an id are two rows: only an id says that a row is one seen before."""
     monkeypatch.setattr(marvin_api, "request", lambda creds, path, **_: b'[{"slug": "a"}, {"slug": "b"}, {"id": "1"}, {"id": "1"}]')
     assert marvin_api.entries(("http://m", "tok")) == [{"slug": "a"}, {"slug": "b"}, {"id": "1"}]
+
+
+# ── the heartbeat's record in Marvin's Trash ──────────────────────────────────────────────────────────────────────────────────────
+
+SLUG = "worker-runner-box-1"
+
+
+def _beat(n=0):
+    return marvin_api.upsert_entry(CREDS, "worker", SLUG, "Runner on box-1", {"status": "idle", "beat": n})
+
+
+def test_a_record_in_the_trash_is_restored_and_written_to_not_made_again(trash_marvin):
+    _beat(1)
+    trash_marvin.trash()  # a person clicked Remove
+    again = _beat(2)
+    assert trash_marvin.slugs() == [SLUG] and trash_marvin.live()[0]["dataJson"]["beat"] == 2  # the same record, back, and written to
+    assert again["slug"] == SLUG and trash_marvin.calls_to("POST", "/api/platform/entries") == ["POST /api/platform/entries"]  # made once, at the first beat
+    assert trash_marvin.calls_to("POST", "/restore") == [f"POST /api/platform/entries/{again['id']}/restore"]
+    _beat(3)
+    assert trash_marvin.slugs() == [SLUG] and len(trash_marvin.calls_to("POST", "/restore")) == 1  # live again: the next beat is a plain update
+
+
+def test_the_trash_is_matched_by_the_exact_slug_on_this_side(trash_marvin):
+    """Marvin answers a query for trashed records with all of them: a name that starts the same (or ends in -2) is another record."""
+    for slug in ("worker-runner-box-10", f"{SLUG}-2", "worker-runner-box", SLUG, "worker-dispatcher-box-1"):
+        trash_marvin.rows.append({"id": f"id-{slug}", "slug": slug, "status": "trashed", "entryType": "worker", "dataJson": {"old": slug}})
+    _beat(1)
+    assert [r["slug"] for r in trash_marvin.live()] == [SLUG] and trash_marvin.live()[0]["dataJson"]["old"] == SLUG  # only its own came back
+    assert trash_marvin.calls_to("POST", "/restore") == [f"POST /api/platform/entries/id-{SLUG}/restore"] and len(trash_marvin.rows) == 5  # nothing new made
+
+
+def test_three_beats_after_the_record_was_moved_to_the_trash_make_no_extra_record(trash_marvin):
+    _beat(1)
+    trash_marvin.trash()
+    _beat(2)
+    _beat(3)
+    assert trash_marvin.slugs() == [SLUG]
+
+
+def _refusing_the_restore(method, path, body):
+    return 500 if path.endswith("/restore") else None
+
+
+def _refusing_to_read_the_trash(method, path, body):
+    return 500 if (body.get("spec") or {}).get("statuses") else None
+
+
+@pytest.mark.parametrize("refuse", [_refusing_the_restore, _refusing_to_read_the_trash])
+def test_when_the_trash_cannot_be_used_a_beat_makes_one_extra_record_and_the_next_beats_use_it(trash_marvin, refuse):
+    """The bug: each beat found nothing under the slug, made a record, Marvin called it -2, -3, -4... a new one every minute."""
+    trash_marvin.refuse = refuse
+    _beat(1)
+    trash_marvin.trash()
+    for n in (2, 3, 4):
+        _beat(n)
+    assert trash_marvin.slugs() == [SLUG, f"{SLUG}-2"]  # one extra, not three
+    assert trash_marvin.live()[0]["dataJson"]["beat"] == 4 and marvin_api._adopted == {(CREDS[0], SLUG): f"{SLUG}-2"}
+
+
+def test_the_extra_record_is_restored_too_when_it_is_the_one_moved_to_the_trash(trash_marvin):
+    trash_marvin.refuse = _refusing_the_restore
+    _beat(1)
+    trash_marvin.trash()
+    _beat(2)  # made as -2 (the restore of the first was refused)
+    trash_marvin.refuse = lambda method, path, body: None  # Marvin answers again
+    trash_marvin.trash(f"{SLUG}-2")
+    _beat(3)
+    assert trash_marvin.slugs() == [SLUG, f"{SLUG}-2"] and [r["slug"] for r in trash_marvin.live()] == [f"{SLUG}-2"]  # no -3
+
+
+def test_a_record_that_is_not_in_the_trash_either_is_made_once_under_its_own_slug(trash_marvin):
+    _beat(1)
+    _beat(2)
+    assert trash_marvin.slugs() == [SLUG] and marvin_api._adopted == {} and not trash_marvin.calls_to("POST", "/restore")
+    assert trash_marvin.calls_to("POST", "/api/platform/entries") == ["POST /api/platform/entries"]  # one create, ever
+
+
+def test_restore_trashed_gives_back_the_row_and_says_none_when_there_is_nothing_to_restore(trash_marvin):
+    assert marvin_api.restore_trashed(CREDS, "worker", SLUG) is None
+    trash_marvin.rows.append({"id": "id-1", "slug": SLUG, "status": "trashed", "entryType": "worker", "dataJson": {"a": 1}})
+    assert marvin_api.restore_trashed(CREDS, "worker", SLUG)["id"] == "id-1" and trash_marvin.live()[0]["slug"] == SLUG
+    trash_marvin.trash()
+    trash_marvin.refuse = _refusing_the_restore
+    assert marvin_api.restore_trashed(CREDS, "worker", SLUG) is None  # a refusal is not raised: the caller makes a new record

@@ -22,7 +22,7 @@ import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from . import jobs, log
+from . import jobs, log, machine
 from .backend import Backend, load_backend
 from .serve import run_job
 
@@ -46,7 +46,7 @@ class Runner:
         return {
             "role": "runner", "host": self.name, "status": status, "current_job": current or "", "kinds": self.contracts,
             "tags": ", ".join(self.tags), "last_seen": self.now().isoformat(), "started_at": self.started_at, "jobs_done": self.jobs_done,
-            **jobs.identity(),
+            "machine": machine.snapshot(), **jobs.identity(),
         }  # fmt: skip
 
     def announce(self, status: str = "idle", current: str | None = None, *, force: bool = False) -> None:

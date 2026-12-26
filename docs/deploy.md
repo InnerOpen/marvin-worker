@@ -58,6 +58,30 @@ Settings -> Workers within a minute. Set `WORKER_POLL_SECONDS=3` to look for job
 each other's fresh claims, so give every runner its own, and keep it the same across restarts: a container recreated without `WORKER_NAME` gets a new machine name and
 recovers nothing. A job that was already `running` when the runner stopped is not touched.
 
+### What the heartbeat says
+
+A runner and a dispatcher each keep one `worker` record and rewrite it about once a minute (and a runner at once when a job starts or ends). Besides the
+role, host (`WORKER_NAME`), status, kinds and `last_seen`, it carries a `machine` object that Settings -> Workers shows. Every key is optional: a
+probe that cannot be answered where the worker runs (no `/proc`, no cgroup, another operating system) leaves its key out, and never delays the beat.
+Nothing in it is an address: the worker looks up no IP. Sizes are binary (1 MB = 2^20 bytes, 1 GB = 2^30).
+
+| key | meaning |
+|---|---|
+| `hostname` | `WORKER_MACHINE` if set (a friendlier name for the machine, since a container's own is a random id), else the machine's name |
+| `cpus` | CPUs this process may use (its CPU affinity; else the count the OS reports) |
+| `cpu_limit` | the container's CPU quota in CPUs (cgroup v2 `cpu.max`, e.g. `1.5`); absent when there is none |
+| `load1`, `load5`, `load15` | load average over 1, 5 and 15 minutes, 2 places |
+| `mem_total_mb`, `mem_used_mb` | the machine's memory (`MemTotal`, and `MemTotal` - `MemAvailable`); when a container has a memory limit (cgroup v2 `memory.max`), that limit and `memory.current` instead |
+| `disk_free_gb`, `disk_total_gb` | the disk holding the worker's working directory, 1 place |
+| `models_free_gb` | free space on `/models`, when that directory exists, 1 place |
+| `host_uptime_s` | seconds since the host booted (`/proc/uptime`; a container reports its host's) |
+| `os`, `arch`, `python` | `Linux 6.8.0-45-generic`, `x86_64`, `3.12.3` |
+| `worker_lib` | this package's version, when it is installed (`pip install .`); an image that only copies the `marvin_worker` folder omits it |
+
+**Removing a worker that is still running does not last.** If its record is moved to the Marvin Trash, the next beat finds it there by its exact slug and
+restores it ("it comes back by itself if it starts again"). Stop the worker first, then Remove. If the restore is ever refused, the worker makes one new
+record (Marvin names it `worker-runner-NAME-2`) and keeps using that one: never one for every beat.
+
 ## Docker
 
 **A runner**, always on:
